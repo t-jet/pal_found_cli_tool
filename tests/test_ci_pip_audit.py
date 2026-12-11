@@ -60,6 +60,34 @@ def test_full_scan_passes_with_exact_inventory(context, monkeypatch):
     assert calls[1][1]["env"]["PIPAPI_PYTHON_LOCATION"] == sys.executable
 
 
+@pytest.mark.parametrize("source_matches", [True, False])
+def test_development_build_requires_checkout_origin(context, monkeypatch, capsys, source_matches):
+    inventory = {**INVENTORY, "pal-found-cli": "0.1.7.dev1+g123"}
+    expected = {name: version for name, version in inventory.items() if name != "pal-found-cli"}
+    origin = scanner.ROOT.as_uri() if source_matches else "file:///another-checkout"
+    monkeypatch.setattr(scanner, "installed_inventory", lambda: inventory.copy())
+    monkeypatch.setattr(
+        scanner.metadata, "distribution",
+        lambda name: SimpleNamespace(read_text=lambda path: json.dumps({"url": origin, "dir_info": {}})),
+    )
+
+    def run(argv, **kwargs):
+        if argv[2] == "pip":
+            return SimpleNamespace(returncode=0)
+        assert argv[-4:-1] == ["--no-deps", "--disable-pip", "-r"]
+        pins = Path(argv[-1]).read_text(encoding="utf-8").splitlines()
+        assert set(pins) == {f"{name}=={version}" for name, version in expected.items()}
+        return SimpleNamespace(returncode=0, stdout=report(expected))
+
+    monkeypatch.setattr(scanner.subprocess, "run", run)
+    if source_matches:
+        assert scanner.main() == 0
+        assert "PyPI advisory coverage unavailable for first-party pal-found-cli" in capsys.readouterr().out
+    else:
+        with pytest.raises(RuntimeError, match="was not installed from the checkout"):
+            scanner.main()
+
+
 @pytest.mark.parametrize("mutation", [
     lambda data: data["dependencies"].pop(),
     lambda data: data["dependencies"].append({"name": "extra", "version": "1", "vulns": []}),

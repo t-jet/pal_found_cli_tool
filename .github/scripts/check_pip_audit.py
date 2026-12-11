@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from packaging.utils import canonicalize_name
 from packaging.version import Version
@@ -127,25 +128,47 @@ def main():
     check_context()
     subprocess.run([sys.executable, "-m", "pip", "check"], check=True, timeout=120)
     before = installed_inventory()
+    expected = before.copy()
+    cli_version = Version(before["pal-found-cli"])
+    if cli_version.is_devrelease and cli_version.local:
+        origin = metadata.distribution("pal-found-cli").read_text("direct_url.json")
+        require(origin is not None, "development CLI is missing install provenance")
+        try:
+            source = json.loads(origin)
+        except ValueError as exc:
+            raise RuntimeError("development CLI install provenance is invalid") from exc
+        require(isinstance(source, dict) and source.get("url") == ROOT.as_uri()
+                and source.get("dir_info") == {},
+                "development CLI was not installed from the checkout")
+        del expected["pal-found-cli"]
+        print(f"PyPI advisory coverage unavailable for first-party pal-found-cli {cli_version}")
     child_env = os.environ.copy()
     child_env["PIPAPI_PYTHON_LOCATION"] = sys.executable
-    audit = subprocess.run(
-        [sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
-         "--vulnerability-service", "pypi", "--progress-spinner", "off", "--timeout", "15"],
-        check=False, capture_output=True, text=True, timeout=600, env=child_env,
-    )
+    command = [sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
+               "--vulnerability-service", "pypi", "--progress-spinner", "off", "--timeout", "15"]
+    with TemporaryDirectory() as directory:
+        if expected != before:
+            requirements = Path(directory) / "installed-requirements.txt"
+            requirements.write_text(
+                "".join(f"{name}=={Version(version)}\n" for name, version in sorted(expected.items())),
+                encoding="utf-8",
+            )
+            command.extend(["--no-deps", "--disable-pip", "-r", str(requirements)])
+        audit = subprocess.run(
+            command, check=False, capture_output=True, text=True, timeout=600, env=child_env,
+        )
     if audit.returncode:
         # A findings report can accompany exit 1. Report the validated reason
         # before falling back to an error category. Never print raw output.
         if audit.stdout.strip():
-            check_report(audit.stdout, before)
+            check_report(audit.stdout, expected)
         error = getattr(audit, "stderr", "").lower()
         if "404 client error" in error or "404 not found" in error:
             raise RuntimeError(f"pip-audit failed: exit {audit.returncode} (HTTP 404)")
         if "timed out" in error or "timeout" in error:
             raise RuntimeError(f"pip-audit failed: exit {audit.returncode} (timeout)")
         raise RuntimeError(f"pip-audit failed: exit {audit.returncode} (no actionable findings report)")
-    count = check_report(audit.stdout, before)
+    count = check_report(audit.stdout, expected)
     require(installed_inventory() == before, "installed inventory changed during scan")
     print(f"Audited {count} installed distributions; no skips or vulnerabilities")
     return 0
