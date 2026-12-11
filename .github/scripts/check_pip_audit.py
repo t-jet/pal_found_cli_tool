@@ -115,6 +115,7 @@ def check_report(raw, inventory):
         require(isinstance(version, str) and bool(version.strip()), "pip-audit dependency version missing")
         require(isinstance(vulns, list), "pip-audit vulnerability list missing")
         normalized = canonicalize_name(name)
+        require(normalized in inventory, "pip-audit coverage differs from installed inventory")
         require(normalized not in observed, f"pip-audit duplicated {normalized}")
         require(not vulns, f"unsuppressed vulnerability in {normalized}")
         observed[normalized] = version
@@ -133,7 +134,17 @@ def main():
          "--vulnerability-service", "pypi", "--progress-spinner", "off", "--timeout", "15"],
         check=False, capture_output=True, text=True, timeout=600, env=child_env,
     )
-    require(audit.returncode == 0, f"pip-audit failed: exit {audit.returncode}")
+    if audit.returncode:
+        # A findings report can accompany exit 1. Report the validated reason
+        # before falling back to an error category. Never print raw output.
+        if audit.stdout.strip():
+            check_report(audit.stdout, before)
+        error = getattr(audit, "stderr", "").lower()
+        if "404 client error" in error or "404 not found" in error:
+            raise RuntimeError(f"pip-audit failed: exit {audit.returncode} (HTTP 404)")
+        if "timed out" in error or "timeout" in error:
+            raise RuntimeError(f"pip-audit failed: exit {audit.returncode} (timeout)")
+        raise RuntimeError(f"pip-audit failed: exit {audit.returncode} (no actionable findings report)")
     count = check_report(audit.stdout, before)
     require(installed_inventory() == before, "installed inventory changed during scan")
     print(f"Audited {count} installed distributions; no skips or vulnerabilities")

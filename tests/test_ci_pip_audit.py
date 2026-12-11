@@ -219,6 +219,19 @@ def test_scanner_error_blocks(context, monkeypatch, code):
     assert "--ignore-vuln" not in calls[1][0]
 
 
+def test_scanner_reports_redacted_http_error(context, monkeypatch):
+    def run(argv, **kwargs):
+        if argv[2] == "pip":
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr="404 Client Error: https://example.test/private"
+        )
+
+    monkeypatch.setattr(scanner.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match=r"^pip-audit failed: exit 1 \(HTTP 404\)$"):
+        scanner.main()
+
+
 def test_inventory_drift_blocks(context, monkeypatch):
     seen = 0
 
