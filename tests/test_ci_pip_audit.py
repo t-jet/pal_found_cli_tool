@@ -1,0 +1,183 @@
+"""Fail-closed controls for the installed-environment dependency audit."""
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / ".github/scripts/check_pip_audit.py"
+spec = importlib.util.spec_from_file_location("check_pip_audit", SCRIPT)
+scanner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scanner)
+INVENTORY = {"pal-found-cli": "0.1.6", "pip-audit": "2.10.1", "filelock": "4.3.0", "bandit": "1.9.4"}
+
+
+def report(inventory=INVENTORY):
+    return json.dumps({
+        "dependencies": [{"name": name, "version": version, "vulns": []}
+                         for name, version in inventory.items()],
+        "fixes": [],
+    })
+
+
+@pytest.fixture
+def context(monkeypatch):
+    monkeypatch.setattr(scanner.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(scanner.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu"})
+    for key, value in {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(scanner.metadata, "version", lambda name: {"pip-audit": "2.10.1", "filelock": "4.3.0"}[name])
+    monkeypatch.setattr(scanner, "installed_inventory", lambda: INVENTORY.copy())
+
+
+def test_full_inventory_passes():
+    assert scanner.check_report(report(), INVENTORY) == 4
+
+
+def test_full_scan_passes_with_exact_inventory(context, monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout=report())
+
+    monkeypatch.setattr(scanner.subprocess, "run", run)
+    assert scanner.main() == 0
+    assert len(calls) == 2
+    assert calls[1][0] == [
+        sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
+        "--progress-spinner", "off", "--timeout", "15",
+    ]
+    assert calls[1][1]["timeout"] == 600
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda data: data["dependencies"].pop(),
+    lambda data: data["dependencies"].append({"name": "extra", "version": "1", "vulns": []}),
+    lambda data: data["dependencies"].append(data["dependencies"][0].copy()),
+    lambda data: data["dependencies"][0].update(version="999"),
+    lambda data: data["dependencies"][0].update(skip_reason="editable"),
+    lambda data: data["dependencies"][0].update(vulns=[{"id": "PYSEC-1", "fix_versions": []}]),
+    lambda data: data["dependencies"][0].pop("vulns"),
+    lambda data: data.update(fixes=[{"name": "foo"}]),
+    lambda data: data.update(unexpected=True),
+])
+def test_incomplete_or_vulnerable_report_blocks(mutation):
+    data = json.loads(report())
+    mutation(data)
+    with pytest.raises(RuntimeError):
+        scanner.check_report(json.dumps(data), INVENTORY)
+
+
+@pytest.mark.parametrize("raw", ["", "not json", "[]", "{}", '{"dependencies":[],"fixes":null}'])
+def test_malformed_report_blocks(raw):
+    with pytest.raises(RuntimeError):
+        scanner.check_report(raw, INVENTORY)
+
+
+@pytest.mark.parametrize("changed", ["GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS"])
+def test_wrong_runner_blocks(context, monkeypatch, changed):
+    monkeypatch.setenv(changed, "wrong")
+    with pytest.raises(RuntimeError):
+        scanner.check_context()
+
+
+@pytest.mark.parametrize("package,version", [("pip-audit", "2.10.2"), ("filelock", "3.32.7"), ("filelock", "5.0")])
+def test_wrong_scanner_or_filelock_version_blocks(context, monkeypatch, package, version):
+    versions = {"pip-audit": "2.10.1", "filelock": "4.3.0"}
+    versions[package] = version
+    monkeypatch.setattr(scanner.metadata, "version", versions.__getitem__)
+    with pytest.raises(RuntimeError):
+        scanner.check_context()
+
+
+def test_inventory_rejects_duplicate_and_unapproved_nltk(monkeypatch):
+    def dist(name, version):
+        return SimpleNamespace(metadata={"Name": name}, version=version)
+
+    monkeypatch.setattr(scanner.metadata, "distributions", lambda: [
+        *[dist(name, version) for name, version in INVENTORY.items()],
+        dist("pip_audit", "2.10.1"),
+    ])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        scanner.installed_inventory()
+    monkeypatch.setattr(scanner.metadata, "distributions", lambda: [
+        *[dist(name, version) for name, version in INVENTORY.items()], dist("nltk", "3.10.3"),
+    ])
+    with pytest.raises(RuntimeError, match="policy review"):
+        scanner.installed_inventory()
+
+
+@pytest.mark.parametrize("missing", ["pal-found-cli", "pip-audit", "filelock", "bandit"])
+def test_inventory_rejects_missing_required_distribution(monkeypatch, missing):
+    rows = [SimpleNamespace(metadata={"Name": name}, version=version)
+            for name, version in INVENTORY.items() if name != missing]
+    monkeypatch.setattr(scanner.metadata, "distributions", lambda: rows)
+    with pytest.raises(RuntimeError, match="required installed distribution missing"):
+        scanner.installed_inventory()
+
+
+def test_inventory_rejects_old_safety_scanner(monkeypatch):
+    rows = [SimpleNamespace(metadata={"Name": name}, version=version)
+            for name, version in {**INVENTORY, "safety": "3.8.1"}.items()]
+    monkeypatch.setattr(scanner.metadata, "distributions", lambda: rows)
+    with pytest.raises(RuntimeError, match="obsolete Safety scanner"):
+        scanner.installed_inventory()
+
+
+@pytest.mark.parametrize("code", [1, 2, 64])
+def test_scanner_error_blocks(context, monkeypatch, code):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[2] == "pip":
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=code, stdout=report())
+
+    monkeypatch.setattr(scanner.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="pip-audit failed"):
+        scanner.main()
+    assert calls[0][0] == [sys.executable, "-m", "pip", "check"]
+    assert calls[1][0][:6] == [sys.executable, "-m", "pip_audit", "--strict", "--format", "json"]
+    assert "--skip-editable" not in calls[1][0]
+    assert "--ignore-vuln" not in calls[1][0]
+
+
+def test_inventory_drift_blocks(context, monkeypatch):
+    seen = 0
+
+    def inventory():
+        nonlocal seen
+        seen += 1
+        result = INVENTORY.copy()
+        if seen > 1:
+            result["filelock"] = "4.3.1"
+        return result
+
+    monkeypatch.setattr(scanner, "installed_inventory", inventory)
+    monkeypatch.setattr(scanner.subprocess, "run", lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout=report()))
+    with pytest.raises(RuntimeError, match="changed during scan"):
+        scanner.main()
+
+
+def test_old_exception_files_removed():
+    assert not (ROOT / ".github/safety-ci-exceptions.yml").exists()
+    assert not (ROOT / ".github/scripts/check_safety.py").exists()
+    assert not (ROOT / ".safety-policy.yml").exists()
+
+
+@pytest.mark.parametrize("name", [".safety-policy.yml", ".github/safety-ci-exceptions.yml"])
+def test_old_exception_reintroduction_blocks(context, monkeypatch, tmp_path, name):
+    monkeypatch.setattr(scanner, "ROOT", tmp_path)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("expired: 2026-12-02")
+    with pytest.raises(RuntimeError, match="obsolete Safety policy"):
+        scanner.check_context()

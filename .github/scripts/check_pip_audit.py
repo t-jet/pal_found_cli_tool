@@ -1,0 +1,107 @@
+"""Audit the complete CI environment and reject incomplete pip-audit results."""
+
+import json
+from importlib import metadata
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def check_context():
+    require(platform.system() == "Linux", "dependency audit requires Linux")
+    require(platform.freedesktop_os_release().get("ID") == "ubuntu", "dependency audit requires Ubuntu")
+    for key, expected in {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Linux",
+    }.items():
+        require(os.environ.get(key) == expected, f"dependency audit requires {key}={expected}")
+    require(metadata.version("pip-audit") == "2.10.1", "pip-audit version changed")
+    require(Version("4.2.1") <= Version(metadata.version("filelock")) < Version("5"),
+            "patched filelock bound changed")
+    for obsolete in (".github/safety-ci-exceptions.yml", ".safety-policy.yml"):
+        require(not (ROOT / obsolete).exists(), f"obsolete Safety policy remains: {obsolete}")
+
+
+def installed_inventory():
+    """Return every installed distribution, rejecting ambiguous metadata."""
+    inventory = {}
+    for distribution in metadata.distributions():
+        name = distribution.metadata.get("Name")
+        version = distribution.version
+        require(isinstance(name, str) and bool(name.strip()), "installed distribution has no name")
+        require(isinstance(version, str) and bool(version.strip()), f"{name} has no version")
+        normalized = canonicalize_name(name)
+        require(normalized not in inventory, f"duplicate installed distribution: {normalized}")
+        inventory[normalized] = version
+    require(inventory, "installed inventory is empty")
+    for required in ("pal-found-cli", "pip-audit", "filelock", "bandit"):
+        require(required in inventory, f"required installed distribution missing: {required}")
+    # Safety's old nltk exception has no approved pip-audit alias or policy.
+    require("safety" not in inventory, "obsolete Safety scanner remains installed")
+    require("nltk" not in inventory, "nltk needs independent policy review")
+    return inventory
+
+
+def check_report(raw, inventory):
+    """Require exact name/version coverage and zero skipped or vulnerable rows."""
+    try:
+        report = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("pip-audit returned invalid JSON") from exc
+    require(isinstance(report, dict) and set(report) == {"dependencies", "fixes"},
+            "pip-audit JSON schema changed")
+    require(isinstance(report["dependencies"], list), "pip-audit dependencies missing")
+    require(isinstance(report["fixes"], list) and not report["fixes"],
+            "pip-audit reported unexpected fixes")
+    observed = {}
+    for row in report["dependencies"]:
+        require(isinstance(row, dict), "pip-audit dependency row malformed")
+        require("skip_reason" not in row, "pip-audit skipped a distribution")
+        require(set(row) == {"name", "version", "vulns"}, "pip-audit dependency schema changed")
+        name, version, vulns = row["name"], row["version"], row["vulns"]
+        require(isinstance(name, str) and bool(name.strip()), "pip-audit dependency name missing")
+        require(isinstance(version, str) and bool(version.strip()), "pip-audit dependency version missing")
+        require(isinstance(vulns, list), "pip-audit vulnerability list missing")
+        normalized = canonicalize_name(name)
+        require(normalized not in observed, f"pip-audit duplicated {normalized}")
+        require(not vulns, f"unsuppressed vulnerability in {normalized}")
+        observed[normalized] = version
+    require(observed == inventory, "pip-audit coverage differs from installed inventory")
+    return len(observed)
+
+
+def main():
+    check_context()
+    subprocess.run([sys.executable, "-m", "pip", "check"], check=True, timeout=120)
+    before = installed_inventory()
+    audit = subprocess.run(
+        [sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
+         "--progress-spinner", "off", "--timeout", "15"],
+        check=False, capture_output=True, text=True, timeout=600,
+    )
+    require(audit.returncode == 0, f"pip-audit failed: exit {audit.returncode}")
+    count = check_report(audit.stdout, before)
+    require(installed_inventory() == before, "installed inventory changed during scan")
+    print(f"Audited {count} installed distributions; no skips or vulnerabilities")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"Dependency audit blocked: {exc}", file=sys.stderr)
+        sys.exit(1)
