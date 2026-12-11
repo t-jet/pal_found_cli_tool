@@ -28,11 +28,15 @@ def check_context():
         "RUNNER_OS": "Linux",
     }.items():
         require(os.environ.get(key) == expected, f"dependency audit requires {key}={expected}")
+    for key in ("PIPAPI_PYTHON_LOCATION", "PIP_AUDIT_VULNERABILITY_SERVICE"):
+        require(key not in os.environ, f"dependency audit forbids {key} override")
     require(metadata.version("pip-audit") == "2.10.1", "pip-audit version changed")
     require(Version("4.2.1") <= Version(metadata.version("filelock")) < Version("5"),
             "patched filelock bound changed")
-    for obsolete in (".github/safety-ci-exceptions.yml", ".safety-policy.yml"):
-        require(not (ROOT / obsolete).exists(), f"obsolete Safety policy remains: {obsolete}")
+    require(not (ROOT / ".github/safety-ci-exceptions.yml").exists(),
+            "expired filelock exceptions remain")
+    require((ROOT / ".safety-policy.yml").is_file(),
+            "nltk policy missing before independent retirement review")
 
 
 def installed_inventory():
@@ -87,10 +91,12 @@ def main():
     check_context()
     subprocess.run([sys.executable, "-m", "pip", "check"], check=True, timeout=120)
     before = installed_inventory()
+    child_env = os.environ.copy()
+    child_env["PIPAPI_PYTHON_LOCATION"] = sys.executable
     audit = subprocess.run(
         [sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
-         "--progress-spinner", "off", "--timeout", "15"],
-        check=False, capture_output=True, text=True, timeout=600,
+         "--vulnerability-service", "pypi", "--progress-spinner", "off", "--timeout", "15"],
+        check=False, capture_output=True, text=True, timeout=600, env=child_env,
     )
     require(audit.returncode == 0, f"pip-audit failed: exit {audit.returncode}")
     count = check_report(audit.stdout, before)

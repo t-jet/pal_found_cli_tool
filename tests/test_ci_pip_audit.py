@@ -32,6 +32,8 @@ def context(monkeypatch):
     monkeypatch.setattr(scanner.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu"})
     for key, value in {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Linux"}.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.delenv("PIPAPI_PYTHON_LOCATION", raising=False)
+    monkeypatch.delenv("PIP_AUDIT_VULNERABILITY_SERVICE", raising=False)
     monkeypatch.setattr(scanner.metadata, "version", lambda name: {"pip-audit": "2.10.1", "filelock": "4.3.0"}[name])
     monkeypatch.setattr(scanner, "installed_inventory", lambda: INVENTORY.copy())
 
@@ -52,9 +54,10 @@ def test_full_scan_passes_with_exact_inventory(context, monkeypatch):
     assert len(calls) == 2
     assert calls[1][0] == [
         sys.executable, "-m", "pip_audit", "--strict", "--format", "json",
-        "--progress-spinner", "off", "--timeout", "15",
+        "--vulnerability-service", "pypi", "--progress-spinner", "off", "--timeout", "15",
     ]
     assert calls[1][1]["timeout"] == 600
+    assert calls[1][1]["env"]["PIPAPI_PYTHON_LOCATION"] == sys.executable
 
 
 @pytest.mark.parametrize("mutation", [
@@ -85,6 +88,13 @@ def test_malformed_report_blocks(raw):
 def test_wrong_runner_blocks(context, monkeypatch, changed):
     monkeypatch.setenv(changed, "wrong")
     with pytest.raises(RuntimeError):
+        scanner.check_context()
+
+
+@pytest.mark.parametrize("key", ["PIPAPI_PYTHON_LOCATION", "PIP_AUDIT_VULNERABILITY_SERVICE"])
+def test_scanner_environment_override_blocks(context, monkeypatch, key):
+    monkeypatch.setenv(key, "unreviewed")
+    with pytest.raises(RuntimeError, match="forbids"):
         scanner.check_context()
 
 
@@ -146,6 +156,7 @@ def test_scanner_error_blocks(context, monkeypatch, code):
         scanner.main()
     assert calls[0][0] == [sys.executable, "-m", "pip", "check"]
     assert calls[1][0][:6] == [sys.executable, "-m", "pip_audit", "--strict", "--format", "json"]
+    assert calls[1][0][6:8] == ["--vulnerability-service", "pypi"]
     assert "--skip-editable" not in calls[1][0]
     assert "--ignore-vuln" not in calls[1][0]
 
@@ -170,14 +181,20 @@ def test_inventory_drift_blocks(context, monkeypatch):
 def test_old_exception_files_removed():
     assert not (ROOT / ".github/safety-ci-exceptions.yml").exists()
     assert not (ROOT / ".github/scripts/check_safety.py").exists()
-    assert not (ROOT / ".safety-policy.yml").exists()
+    assert (ROOT / ".safety-policy.yml").is_file()
 
 
-@pytest.mark.parametrize("name", [".safety-policy.yml", ".github/safety-ci-exceptions.yml"])
-def test_old_exception_reintroduction_blocks(context, monkeypatch, tmp_path, name):
+def test_old_exception_reintroduction_blocks(context, monkeypatch, tmp_path):
     monkeypatch.setattr(scanner, "ROOT", tmp_path)
-    path = tmp_path / name
+    (tmp_path / ".safety-policy.yml").write_text("nltk policy under review")
+    path = tmp_path / ".github/safety-ci-exceptions.yml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("expired: 2026-12-02")
-    with pytest.raises(RuntimeError, match="obsolete Safety policy"):
+    with pytest.raises(RuntimeError, match="expired filelock"):
+        scanner.check_context()
+
+
+def test_nltk_policy_must_remain_until_review(context, monkeypatch, tmp_path):
+    monkeypatch.setattr(scanner, "ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="nltk policy missing"):
         scanner.check_context()
