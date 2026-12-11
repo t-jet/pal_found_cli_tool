@@ -124,22 +124,62 @@ def test_inventory_rejects_duplicate_and_unapproved_nltk(monkeypatch):
         scanner.installed_inventory()
 
 
-def test_duplicate_error_identifies_both_metadata_records(monkeypatch):
+def test_duplicate_error_identifies_both_metadata_records(monkeypatch, tmp_path):
     rows = [SimpleNamespace(metadata={"Name": name}, version=version)
             for name, version in INVENTORY.items()]
-    rows[0]._path = "/first/pal_found_cli.egg-info"
+    rows[0]._path = tmp_path / "secret-user" / "pal_found_cli.egg-info"
     rows.append(SimpleNamespace(
         metadata={"Name": "pal_found_cli"},
         version="0.1.7",
-        _path="/second/pal_found_cli.dist-info",
+        _path=tmp_path / "secret-mount" / "pal_found_cli-0.1.7.dist-info",
     ))
     monkeypatch.setattr(scanner.metadata, "distributions", lambda: rows)
     with pytest.raises(RuntimeError) as error:
         scanner.installed_inventory()
     message = str(error.value)
     assert "duplicate installed distribution: pal-found-cli" in message
-    assert "first=0.1.6 at /first/pal_found_cli.egg-info" in message
-    assert "second=0.1.7 at /second/pal_found_cli.dist-info" in message
+    assert "first=0.1.6 at outside-approved-roots:pal_found_cli.egg-info" in message
+    assert "second=0.1.7 at outside-approved-roots:pal_found_cli-0.1.7.dist-info" in message
+    assert "secret-user" not in message
+    assert "secret-mount" not in message
+
+
+def test_metadata_location_classes_and_redacts_unapproved_basename(tmp_path):
+    repository = tmp_path / "secret-repository"
+    environment = tmp_path / "secret-environment"
+    outside = tmp_path / "secret-outside"
+    expected = "pal_found_cli-0.1.6.dist-info"
+    assert scanner.metadata_location(
+        repository / expected, "pal-found-cli", "0.1.6", repository, environment,
+    ) == f"repository:{expected}"
+    assert scanner.metadata_location(
+        environment / expected, "pal-found-cli", "0.1.6", repository, environment,
+    ) == f"environment:{expected}"
+    assert scanner.metadata_location(
+        outside / expected, "pal-found-cli", "0.1.6", repository, environment,
+    ) == f"outside-approved-roots:{expected}"
+    assert scanner.metadata_location(
+        outside / "token_secret.dist-info", "pal-found-cli", "0.1.6", repository, environment,
+    ) == "outside-approved-roots:<redacted>"
+    assert scanner.metadata_location(None, "pal-found-cli", "0.1.6") == "unavailable:<redacted>"
+
+
+def test_same_version_duplicate_still_fails_without_path_disclosure(monkeypatch, tmp_path):
+    rows = [SimpleNamespace(metadata={"Name": name}, version=version)
+            for name, version in INVENTORY.items()]
+    rows[0]._path = tmp_path / "secret-user" / "first" / "pal_found_cli-0.1.6.dist-info"
+    rows.append(SimpleNamespace(
+        metadata={"Name": "pal_found_cli"}, version="0.1.6",
+        _path=tmp_path / "secret-user" / "second" / "token_secret.dist-info",
+    ))
+    monkeypatch.setattr(scanner.metadata, "distributions", lambda: rows)
+    with pytest.raises(RuntimeError, match="duplicate installed distribution") as error:
+        scanner.installed_inventory()
+    message = str(error.value)
+    assert "first=0.1.6 at outside-approved-roots:pal_found_cli-0.1.6.dist-info" in message
+    assert "second=0.1.6 at outside-approved-roots:<redacted>" in message
+    assert "secret-user" not in message
+    assert "token_secret" not in message
 
 
 @pytest.mark.parametrize("missing", ["pal-found-cli", "pip-audit", "filelock", "bandit"])

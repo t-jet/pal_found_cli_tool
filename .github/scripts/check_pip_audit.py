@@ -19,6 +19,33 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def metadata_location(path, name, version, repository_root=ROOT, environment_root=None):
+    """Describe metadata without exposing absolute or arbitrary path components."""
+    if path is None:
+        return "unavailable:<redacted>"
+    location = Path(path)
+    if not location.is_absolute():
+        return "unavailable:<redacted>"
+    location = location.resolve()
+    environment_root = Path(sys.prefix) if environment_root is None else Path(environment_root)
+    if location.is_relative_to(repository_root.resolve()):
+        location_class = "repository"
+    elif location.is_relative_to(environment_root.resolve()):
+        location_class = "environment"
+    else:
+        location_class = "outside-approved-roots"
+    normalized = canonicalize_name(name)
+    basename = location.name
+    allowed = {
+        f"{normalized}.egg-info",
+        f"{normalized.replace('-', '_')}.egg-info",
+        f"{normalized}-{version}.dist-info",
+        f"{normalized.replace('-', '_')}-{version}.dist-info",
+    }
+    safe_basename = basename if basename.lower() in allowed else "<redacted>"
+    return f"{location_class}:{safe_basename}"
+
+
 def check_context():
     require(platform.system() == "Linux", "dependency audit requires Linux")
     require(platform.freedesktop_os_release().get("ID") == "ubuntu", "dependency audit requires Ubuntu")
@@ -49,7 +76,7 @@ def installed_inventory():
         require(isinstance(name, str) and bool(name.strip()), "installed distribution has no name")
         require(isinstance(version, str) and bool(version.strip()), f"{name} has no version")
         normalized = canonicalize_name(name)
-        path = str(getattr(distribution, "_path", "<unknown>"))
+        path = metadata_location(getattr(distribution, "_path", None), name, version)
         if normalized in inventory:
             previous = metadata_paths[normalized]
             raise RuntimeError(
