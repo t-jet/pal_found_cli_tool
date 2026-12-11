@@ -42,14 +42,22 @@ def check_context():
 def installed_inventory():
     """Return every installed distribution, rejecting ambiguous metadata."""
     inventory = {}
+    metadata_paths = {}
     for distribution in metadata.distributions():
         name = distribution.metadata.get("Name")
         version = distribution.version
         require(isinstance(name, str) and bool(name.strip()), "installed distribution has no name")
         require(isinstance(version, str) and bool(version.strip()), f"{name} has no version")
         normalized = canonicalize_name(name)
-        require(normalized not in inventory, f"duplicate installed distribution: {normalized}")
+        path = str(getattr(distribution, "_path", "<unknown>"))
+        if normalized in inventory:
+            previous = metadata_paths[normalized]
+            raise RuntimeError(
+                f"duplicate installed distribution: {normalized}; "
+                f"first={inventory[normalized]} at {previous}; second={version} at {path}"
+            )
         inventory[normalized] = version
+        metadata_paths[normalized] = path
     require(inventory, "installed inventory is empty")
     for required in ("pal-found-cli", "pip-audit", "filelock", "bandit"):
         require(required in inventory, f"required installed distribution missing: {required}")

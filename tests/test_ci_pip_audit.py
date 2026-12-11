@@ -124,6 +124,24 @@ def test_inventory_rejects_duplicate_and_unapproved_nltk(monkeypatch):
         scanner.installed_inventory()
 
 
+def test_duplicate_error_identifies_both_metadata_records(monkeypatch):
+    rows = [SimpleNamespace(metadata={"Name": name}, version=version)
+            for name, version in INVENTORY.items()]
+    rows[0]._path = "/first/pal_found_cli.egg-info"
+    rows.append(SimpleNamespace(
+        metadata={"Name": "pal_found_cli"},
+        version="0.1.7",
+        _path="/second/pal_found_cli.dist-info",
+    ))
+    monkeypatch.setattr(scanner.metadata, "distributions", lambda: rows)
+    with pytest.raises(RuntimeError) as error:
+        scanner.installed_inventory()
+    message = str(error.value)
+    assert "duplicate installed distribution: pal-found-cli" in message
+    assert "first=0.1.6 at /first/pal_found_cli.egg-info" in message
+    assert "second=0.1.7 at /second/pal_found_cli.dist-info" in message
+
+
 @pytest.mark.parametrize("missing", ["pal-found-cli", "pip-audit", "filelock", "bandit"])
 def test_inventory_rejects_missing_required_distribution(monkeypatch, missing):
     rows = [SimpleNamespace(metadata={"Name": name}, version=version)
